@@ -17,6 +17,7 @@
 timezone: America/New_York
 feed_horizon_days: 730          # Airbnb imports up to 2 years; nights past Wyndham's window are blocked
 consumer_type: "REF|CLUB WYNDHAM PLUS"
+pages_url: https://thecurtis76.github.io/wyndham-airbnb-sync   # where the feeds are published
 
 resorts:
   bonnet-creek:    { name: Club Wyndham Bonnet Creek,     product_id: "PI|R000000000045" }

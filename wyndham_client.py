@@ -152,8 +152,8 @@ class WyndhamClient:
         """Okta wants a texted code. In Terminal: send it, ask for it, trust this device."""
         if not self.interactive:
             raise MfaRequired(
-                "Club Wyndham asked for a verification code. Run ./run_sync.sh once in Terminal; it will "
-                "text you a code, ask you to type it, and remember this device for scheduled runs."
+                "Club Wyndham asked for a verification code. In Terminal, run ./run_sync.sh --check-signin; "
+                "it will text you a code, ask you to type it, and remember this device for scheduled runs."
             )
         send = page.get_by_role("button", name=re.compile(r"send code", re.I)).or_(
             page.get_by_role("link", name=re.compile(r"send code", re.I))).or_(
@@ -283,33 +283,47 @@ class WyndhamClient:
             time.sleep(2 * (attempt + 1))
         raise WyndhamError(f"{product_id} {s}..{e} failed: {last}")
 
+    def _launch(self, p):
+        """Open the persistent profile in full Chromium (new-headless), with diagnostics hooks."""
+        # channel="chromium" = full Chrome in new-headless mode (not the stripped
+        # headless shell), with a normal user agent. A persistent profile keeps
+        # Okta's "don't ask again on this device" between runs.
+        major = _chrome_major(p)
+        ctx = p.chromium.launch_persistent_context(
+            self.profile_dir, headless=self.headless, channel="chromium",
+            args=["--disable-blink-features=AutomationControlled"],
+            user_agent=_UA.format(major=major), locale="en-US", timezone_id="America/New_York",
+            viewport={"width": 1440, "height": 900})
+        ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        page.on("console", lambda m: m.type == "error" and self._log.append(f"console: {m.text[:200]}"))
+        page.on("response", lambda r: r.status >= 400 and self._log.append(
+            f"HTTP {r.status} {r.request.method} {r.url.split('?')[0][:150]}"))
+        page.on("requestfailed", lambda r: self._log.append(
+            f"FAILED {r.method} {r.url.split('?')[0][:150]} ({r.failure})"))
+        return ctx, page
+
+    def _signed_in(self, ctx, page: Page, product_id: str):
+        try:
+            self._capture_headers(page, product_id)
+        except WyndhamError:
+            self._dump(page, "signin-failure")
+            ctx.close()
+            raise
+
+    def check_signin(self, product_id: str) -> None:
+        """Sign in and reach the API, then stop. Raises MfaRequired if a texted code is needed."""
+        with sync_playwright() as p:
+            ctx, page = self._launch(p)
+            self._signed_in(ctx, page, product_id)
+            ctx.close()
+
     def fetch(self, resorts: dict[str, str], start: dt.date, end: dt.date) -> dict[str, dict[str, dict[str, int]]]:
         """resorts: {key: product_id}. Returns {key: {date: {label: units}}}."""
         out: dict[str, dict[str, dict[str, int]]] = {}
         with sync_playwright() as p:
-            # channel="chromium" = full Chrome in new-headless mode (not the stripped
-            # headless shell), with a normal user agent. A persistent profile keeps
-            # Okta's "don't ask again on this device" between runs.
-            major = _chrome_major(p)
-            ctx = p.chromium.launch_persistent_context(
-                self.profile_dir, headless=self.headless, channel="chromium",
-                args=["--disable-blink-features=AutomationControlled"],
-                user_agent=_UA.format(major=major), locale="en-US", timezone_id="America/New_York",
-                viewport={"width": 1440, "height": 900})
-            ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-            page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            page.on("console", lambda m: m.type == "error" and self._log.append(f"console: {m.text[:200]}"))
-            page.on("response", lambda r: r.status >= 400 and self._log.append(
-                f"HTTP {r.status} {r.request.method} {r.url.split('?')[0][:150]}"))
-            page.on("requestfailed", lambda r: self._log.append(
-                f"FAILED {r.method} {r.url.split('?')[0][:150]} ({r.failure})"))
-            first_pid = next(iter(resorts.values()))
-            try:
-                self._capture_headers(page, first_pid)
-            except WyndhamError:
-                self._dump(page, "signin-failure")
-                ctx.close()
-                raise
+            ctx, page = self._launch(p)
+            self._signed_in(ctx, page, next(iter(resorts.values())))
 
             for key, pid in resorts.items():
                 nights: dict[str, dict[str, int]] = {}

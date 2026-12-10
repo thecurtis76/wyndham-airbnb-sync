@@ -140,3 +140,42 @@ def build_all(listings: list[Listing], data: dict[str, Availability], blocks: li
         blocked = blocked_nights(l, data[l.resort], today, horizon_days, blocks)
         feeds[l.slug] = (render_ics(l, to_ranges(blocked), generated), horizon_days - len(blocked))
     return feeds
+
+
+# -- comparing feeds (dry run) ------------------------------------------------
+
+def parse_blocked(ics_text: str) -> set[dt.date]:
+    """Blocked nights in a feed produced by render_ics (all-day DTSTART/DTEND pairs)."""
+    nights: set[dt.date] = set()
+    start = None
+    for line in ics_text.splitlines():
+        if line.startswith("DTSTART;VALUE=DATE:"):
+            start = dt.datetime.strptime(line.split(":", 1)[1].strip(), "%Y%m%d").date()
+        elif line.startswith("DTEND;VALUE=DATE:") and start:
+            end = dt.datetime.strptime(line.split(":", 1)[1].strip(), "%Y%m%d").date()
+            d = start
+            while d < end:
+                nights.add(d)
+                d += dt.timedelta(days=1)
+            start = None
+    return nights
+
+
+def diff_feeds(old_ics: str, new_ics: str, today: dt.date, days: int) -> tuple[list[dt.date], list[dt.date]]:
+    """(nights that would open, nights that would close) within the next `days` nights."""
+    window = {today + dt.timedelta(days=i) for i in range(days)}
+    old, new = parse_blocked(old_ics) & window, parse_blocked(new_ics) & window
+    return sorted(old - new), sorted(new - old)
+
+
+def summarize_dates(days: list[dt.date], limit: int = 6) -> str:
+    """'Dec 14–16, Dec 20, Jan 3–9 (+2 more ranges)'"""
+    ranges = to_ranges(days)
+    parts = []
+    for s, e in ranges[:limit]:
+        last = e - dt.timedelta(days=1)
+        parts.append(f"{s:%b} {s.day}" if s == last else
+                     f"{s:%b} {s.day}–{last.day}" if s.month == last.month else
+                     f"{s:%b} {s.day}–{last:%b} {last.day}")
+    more = len(ranges) - limit
+    return ", ".join(parts) + (f" (+{more} more ranges)" if more > 0 else "")

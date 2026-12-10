@@ -5,6 +5,9 @@ Usage:
   python sync.py --out public                      # live fetch (needs credentials)
   python sync.py --out public --from-json data.json  # build from saved data (testing)
   python sync.py --out public --save-json data.json  # also save the raw fetch
+  python sync.py --dry-run                         # show what would change; publish nothing
+  python sync.py --check-signin                    # sign in only (enter a texted code if asked)
+  python sync.py --status                          # summarize recent scheduled runs
 
 Environment:
   WYNDHAM_USERNAME, WYNDHAM_PASSWORD  Club Wyndham sign-in (every run)
@@ -23,7 +26,7 @@ from zoneinfo import ZoneInfo
 
 import yaml
 
-from feeds import Block, FeedError, Listing, build_all
+from feeds import Block, FeedError, Listing, build_all, diff_feeds, summarize_dates
 
 ROOT = pathlib.Path(__file__).parent
 
@@ -51,6 +54,61 @@ def _date(v) -> dt.date:
     return v if isinstance(v, dt.date) else dt.date.fromisoformat(str(v))
 
 
+EXIT_NEEDS_CODE = 3   # run_sync.sh uses this to send a specific notification
+
+
+def feed_base(cfg) -> str | None:
+    token = os.environ.get("FEED_TOKEN", "").strip("/")
+    base = (cfg.get("pages_url") or "").rstrip("/")
+    return f"{base}/{token}" if base and token else None
+
+
+def make_client(cfg, headed: bool):
+    from wyndham_client import WyndhamClient
+    return WyndhamClient(
+        profile_dir=os.environ.get("WYNDHAM_PROFILE", str(ROOT / ".wyndham-profile")),
+        username=os.environ.get("WYNDHAM_USERNAME"),
+        password=os.environ.get("WYNDHAM_PASSWORD"),
+        consumer_type=cfg.get("consumer_type", "REF|CLUB WYNDHAM PLUS"),
+        headless=not headed,
+        interactive=sys.stdin.isatty(),
+    )
+
+
+def fail(e: Exception):
+    from wyndham_client import MfaRequired
+    print(f"ERROR: {e}", file=sys.stderr)
+    sys.exit(EXIT_NEEDS_CODE if isinstance(e, MfaRequired) else 1)
+
+
+def dry_run_report(cfg, listings, feeds, today: dt.date, days: int) -> None:
+    import urllib.request
+    base = feed_base(cfg)
+    print(f"\nDry run: changes Airbnb would see over the next {days} nights "
+          f"(compared with the feeds published now):")
+    for l in listings:
+        new_ics, open_n = feeds[l.slug]
+        if not base:
+            print(f"  {l.slug}: {open_n} open nights (no FEED_TOKEN/pages_url, can't compare)")
+            continue
+        try:
+            with urllib.request.urlopen(f"{base}/{l.slug}.ics", timeout=15) as r:
+                old_ics = r.read().decode()
+        except Exception as e:  # noqa: BLE001
+            print(f"  {l.slug}: couldn't read the published feed ({e})")
+            continue
+        opening, closing = diff_feeds(old_ics, new_ics, today, days)
+        if not opening and not closing:
+            print(f"  {l.slug:40s} no change")
+            continue
+        print(f"  {l.slug}:")
+        if opening:
+            print(f"      would OPEN  {len(opening):3d}: {summarize_dates(opening)}")
+        if closing:
+            print(f"      would BLOCK {len(closing):3d}: {summarize_dates(closing)}")
+    print("Nothing was published.")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="public")
@@ -58,6 +116,13 @@ def main():
     ap.add_argument("--save-json", help="save the raw Wyndham data here")
     ap.add_argument("--today", help="override today's date (YYYY-MM-DD), for testing")
     ap.add_argument("--headed", action="store_true", help="show the browser while fetching")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="fetch and build, then show what would change vs. the published feeds; write nothing")
+    ap.add_argument("--dry-run-days", type=int, default=120, help="how far ahead the dry run compares")
+    ap.add_argument("--check-signin", action="store_true",
+                    help="only sign in to Club Wyndham and reach the availability API")
+    ap.add_argument("--status", action="store_true", help="summarize recent scheduled runs")
+    ap.add_argument("--days", type=int, default=7, help="days of history for --status")
     args = ap.parse_args()
 
     cfg, listings, blocks = load_config()
@@ -68,23 +133,30 @@ def main():
     resorts = {k: v["product_id"] for k, v in cfg["resorts"].items()
                if any(l.resort == k for l in listings)}
 
+    if args.status:
+        import status
+        base = feed_base(cfg)
+        print(status.report(args.days, f"{base}/last-sync.txt" if base else None))
+        return
+
+    if args.check_signin:
+        from wyndham_client import WyndhamError
+        try:
+            make_client(cfg, args.headed).check_signin(next(iter(resorts.values())))
+        except WyndhamError as e:
+            fail(e)
+        print("Sign-in OK: Club Wyndham accepted this Mac without a verification code.")
+        return
+
     if args.from_json:
         data = json.loads(pathlib.Path(args.from_json).read_text())
     else:
-        from wyndham_client import WyndhamClient, WyndhamError
-        client = WyndhamClient(
-            profile_dir=os.environ.get("WYNDHAM_PROFILE", str(ROOT / ".wyndham-profile")),
-            username=os.environ.get("WYNDHAM_USERNAME"),
-            password=os.environ.get("WYNDHAM_PASSWORD"),
-            consumer_type=cfg.get("consumer_type", "REF|CLUB WYNDHAM PLUS"),
-            headless=not args.headed,
-            interactive=sys.stdin.isatty(),
-        )
+        from wyndham_client import WyndhamError
         # Wyndham's window is ~15 months; ask for 16 and let the rest be blocked.
         try:
-            data = client.fetch(resorts, today, today + dt.timedelta(days=490))
+            data = make_client(cfg, args.headed).fetch(resorts, today, today + dt.timedelta(days=490))
         except WyndhamError as e:
-            sys.exit(f"ERROR: {e}")
+            fail(e)
     if args.save_json:
         pathlib.Path(args.save_json).write_text(json.dumps(data))
 
@@ -93,14 +165,19 @@ def main():
     except FeedError as e:
         sys.exit(f"ERROR: {e}")
 
+    print(f"Feeds for {today} (horizon {horizon} nights):")
+    for l in listings:
+        print(f"  {l.slug:40s} {feeds[l.slug][1]:4d} open nights")
+
+    if args.dry_run:
+        dry_run_report(cfg, listings, feeds, today, args.dry_run_days)
+        return
+
     token = os.environ.get("FEED_TOKEN", "").strip("/")
     out = pathlib.Path(args.out) / token if token else pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    print(f"Feeds for {today} (horizon {horizon} nights):")
     for l in listings:
-        text, open_nights = feeds[l.slug]
-        (out / f"{l.slug}.ics").write_text(text, newline="")
-        print(f"  {l.slug:40s} {open_nights:4d} open nights")
+        (out / f"{l.slug}.ics").write_text(feeds[l.slug][0], newline="")
     # Keep Pages from listing anything useful at the site root.
     (pathlib.Path(args.out) / "index.html").write_text("<!doctype html><title>.</title>\n")
     (pathlib.Path(args.out) / ".nojekyll").write_text("")
