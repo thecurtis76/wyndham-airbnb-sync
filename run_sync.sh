@@ -22,6 +22,11 @@ notify() {
   osascript -e "display notification \"$1\" with title \"Wyndham → Airbnb sync\"" >/dev/null 2>&1 || true
 }
 
+# Pick up new Python requirements after a `git pull` (quietly; once per change).
+if [ requirements.txt -nt .venv/.requirements-installed ]; then
+  .venv/bin/pip install -q -r requirements.txt && touch .venv/.requirements-installed
+fi
+
 MODE=sync
 for a in "$@"; do
   case "$a" in

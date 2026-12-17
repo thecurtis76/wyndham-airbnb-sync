@@ -4,7 +4,6 @@ from __future__ import annotations
 import datetime as dt
 import pathlib
 import re
-import urllib.request
 from dataclasses import dataclass, field
 
 LOG = pathlib.Path.home() / "Library/Logs/wyndham-airbnb-sync.log"
@@ -83,9 +82,9 @@ def next_scheduled(now: dt.datetime) -> dt.datetime:
 
 
 def published_at(url: str) -> str:
+    from feeds import https_get
     try:
-        with urllib.request.urlopen(url, timeout=10) as r:
-            return r.read().decode().strip()
+        return https_get(url, timeout=10).strip()
     except Exception as e:  # noqa: BLE001 - informational only
         return f"(couldn't read {url}: {e})"
 

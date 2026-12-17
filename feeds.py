@@ -12,6 +12,19 @@ from dataclasses import dataclass, field
 Availability = dict[str, dict[str, int]]   # date -> label -> units available
 
 
+def https_get(url: str, timeout: int = 15) -> str:
+    """GET a URL. Uses certifi's CA list: python.org's macOS Python ships without one."""
+    import ssl
+    import urllib.request
+    try:
+        import certifi
+        ctx = ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        ctx = ssl.create_default_context()
+    with urllib.request.urlopen(url, timeout=timeout, context=ctx) as r:
+        return r.read().decode()
+
+
 class FeedError(Exception):
     """Raised when data looks wrong enough that publishing would be unsafe."""
 

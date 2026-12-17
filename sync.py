@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo
 
 import yaml
 
-from feeds import Block, FeedError, Listing, build_all, diff_feeds, summarize_dates
+from feeds import Block, FeedError, Listing, build_all, diff_feeds, https_get, summarize_dates
 
 ROOT = pathlib.Path(__file__).parent
 
@@ -82,7 +82,6 @@ def fail(e: Exception):
 
 
 def dry_run_report(cfg, listings, feeds, today: dt.date, days: int) -> None:
-    import urllib.request
     base = feed_base(cfg)
     print(f"\nDry run: changes Airbnb would see over the next {days} nights "
           f"(compared with the feeds published now):")
@@ -92,8 +91,7 @@ def dry_run_report(cfg, listings, feeds, today: dt.date, days: int) -> None:
             print(f"  {l.slug}: {open_n} open nights (no FEED_TOKEN/pages_url, can't compare)")
             continue
         try:
-            with urllib.request.urlopen(f"{base}/{l.slug}.ics", timeout=15) as r:
-                old_ics = r.read().decode()
+            old_ics = https_get(f"{base}/{l.slug}.ics")
         except Exception as e:  # noqa: BLE001
             print(f"  {l.slug}: couldn't read the published feed ({e})")
             continue
