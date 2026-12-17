@@ -50,6 +50,10 @@ async ({url, headers, body}) => {
 _UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36")
 
+def _first_line(e: Exception) -> str:
+    return (str(e).strip().splitlines() or [type(e).__name__])[0][:200]
+
+
 def _chrome_major(p) -> str:
     """Chrome major version of Playwright's bundled browser (for a matching user agent)."""
     b = p.chromium.launch(headless=True, channel="chromium")
@@ -93,16 +97,24 @@ class WyndhamClient:
         self._log: list[str] = []
 
     # -- session ---------------------------------------------------------
+    def _body_text(self, page: Page) -> str:
+        # evaluate() is cheaper than inner_text() on Wyndham's heavy pages and doesn't
+        # wait on layout; it throws while a navigation is in flight, which we treat as "".
+        try:
+            return (page.evaluate("() => (document.body && document.body.innerText) || ''") or "").lower()
+        except PWError:
+            return ""
+
     def _state(self, page: Page) -> str:
-        """Classify the current page: calendar | login | mfa | error | loading."""
-        if "/login" not in page.url and page.locator("#suiteType").count() > 0:
+        """Classify the page: calendar | login | mfa | error | signed_in | maintenance | loading."""
+        url = page.url
+        if "down-for-maintenance" in url or "/maintenance" in url:
+            return "maintenance"
+        if "/login" not in url and page.locator("#suiteType").count() > 0:
             return "calendar"
         if page.locator(", ".join(_MFA_SELECTORS)).count() > 0:
             return "mfa"
-        try:
-            body = page.inner_text("body", timeout=2_000).lower()
-        except PWError:
-            body = ""
+        body = self._body_text(page)
         if any(p in body for p in _MFA_PHRASES):
             return "mfa"
         if page.locator(".o-form-error-container:not(:empty), .okta-form-infobox-error").count() > 0:
@@ -111,6 +123,12 @@ class WyndhamClient:
             return "login"
         if "log out" in body:
             return "signed_in"
+        if not body:   # couldn't read the text; fall back to a visible "Log Out" control
+            try:
+                if page.get_by_text("Log Out", exact=True).first.is_visible(timeout=1_000):
+                    return "signed_in"
+            except PWError:
+                pass
         return "loading"
 
     def _wait_state(self, page: Page, want: set[str], timeout_s: int) -> str:
@@ -125,22 +143,44 @@ class WyndhamClient:
 
     def _login(self, page: Page):
         if not (self.username and self.password):
-            raise WyndhamError("Session expired and WYNDHAM_USERNAME / WYNDHAM_PASSWORD are not set.")
+            raise WyndhamError("WYNDHAM_USERNAME / WYNDHAM_PASSWORD are not set.")
         print("Signing in to Club Wyndham...")
-        page.locator("input[name=username]").wait_for(state="visible", timeout=30_000)
+        user, pw = page.locator("input[name=username]"), page.locator("input[name=password]")
+        user.wait_for(state="visible", timeout=45_000)
         try:
             page.wait_for_load_state("networkidle", timeout=15_000)
         except PWError:
             pass  # analytics scripts can keep the network busy; the form is visible anyway
-        page.locator("input[name=username]").fill(self.username)
-        page.locator("input[name=password]").fill(self.password)
-        page.locator("input[name=password]").press("Enter")
-        # Leave the login form, then land somewhere definite.
-        page.wait_for_timeout(3_000)
-        state = self._wait_state(page, {"mfa", "error", "calendar", "signed_in"}, 60)
+        # The Okta widget can re-render after first paint and wipe what was typed;
+        # fill until both values stick.
+        for _ in range(3):
+            user.fill(self.username)
+            pw.fill(self.password)
+            page.wait_for_timeout(500)
+            if user.input_value() == self.username and pw.input_value() == self.password:
+                break
+            page.wait_for_timeout(1_500)
+        submit = page.locator("#okta-signin-submit, form input[type=submit], form button[type=submit]").first
+        try:
+            submit.click(timeout=5_000)
+        except PWError:
+            pw.press("Enter")
+
+        deadline = time.time() + 120
+        submitted_at = time.time()
+        state = "loading"
+        while time.time() < deadline:
+            page.wait_for_timeout(1_000)
+            state = self._state(page)
+            if state in ("mfa", "error", "calendar", "signed_in", "maintenance"):
+                break
+            if state == "login" and time.time() - submitted_at > 20:
+                raise WyndhamError("the login form ignored the submit")
         if state == "mfa":
             self._complete_mfa(page)
             state = self._wait_state(page, {"error", "calendar", "signed_in"}, 90)
+        if state == "maintenance":
+            raise WyndhamError("Club Wyndham is down for maintenance")
         if state == "error":
             msg = page.locator(".o-form-error-container, .okta-form-infobox-error").first.inner_text()
             raise WyndhamError(f"Sign-in was rejected: {msg.strip()[:200]}")
@@ -185,9 +225,12 @@ class WyndhamClient:
     def _open_calendar(self, page: Page, product_id: str):
         # Sessions last about an hour and signed-out owner pages don't always
         # redirect, so start every run at the login page.
-        for attempt in (1, 2):
+        attempts = 3
+        for attempt in range(1, attempts + 1):
             page.goto(LOGIN_URL, wait_until="domcontentloaded")
-            state = self._wait_state(page, {"login", "signed_in", "mfa", "calendar"}, 60)
+            state = self._wait_state(page, {"login", "signed_in", "mfa", "calendar", "maintenance"}, 90)
+            if state == "maintenance":
+                raise WyndhamError("Club Wyndham is down for maintenance")
             if state != "login":
                 break
             try:
@@ -197,18 +240,17 @@ class WyndhamClient:
             except MfaRequired:
                 raise
             except WyndhamError as e:
-                # The login form occasionally ignores the submit (a script on the
-                # page errors out). Reload and try once more.
-                if attempt == 2:
+                if "maintenance" in str(e) or "rejected" in str(e) or attempt == attempts:
                     raise
-                print(f"Sign-in attempt 1 failed ({e}); retrying...")
+                print(f"Sign-in attempt {attempt} failed ({e}); retrying...")
+                page.wait_for_timeout(5_000 * attempt)
         if state == "mfa":
             self._complete_mfa(page)
             state = self._wait_state(page, {"signed_in", "calendar"}, 90)
         elif state not in ("signed_in", "calendar"):
             raise WyndhamError(f"Login page did not load (at {page.url}, state={state}).")
         page.goto(CALENDAR_URL.format(pid=product_id), wait_until="domcontentloaded")
-        state = self._wait_state(page, {"calendar", "login", "mfa"}, 60)
+        state = self._wait_state(page, {"calendar", "login", "mfa", "maintenance"}, 90)
         if state != "calendar":
             raise WyndhamError(f"Calendar page did not load after sign-in (at {page.url}, state={state}).")
 
@@ -243,21 +285,21 @@ class WyndhamClient:
         print("Signed in; captured API credentials.")
 
     def _dump(self, page: Page, tag: str):
-        """Save what the browser was showing, for the workflow's debug artifact."""
+        """Save what the browser was showing (debug/), and print a short summary to the log."""
         d = pathlib.Path("debug")
         d.mkdir(exist_ok=True)
         try:
-            page.screenshot(path=str(d / f"{tag}.png"), full_page=True)
+            page.screenshot(path=str(d / f"{tag}.png"), full_page=True, timeout=20_000)
             (d / f"{tag}.html").write_text(page.content())
         except PWError:
             pass
-        print(f"[debug] {tag}: url={page.url} title={page.title()!r} (screenshot saved to debug/)")
         try:
-            text = " ".join(page.inner_text("body", timeout=3_000).split())
+            title = page.title()
         except PWError:
-            text = "(could not read page text)"
+            title = "?"
+        print(f"[debug] {tag}: url={page.url} title={title!r} (screenshot saved to debug/)")
+        text = " ".join(self._body_text(page).split()) or "(could not read page text)"
         print(f"[debug] page text: {text[:800]}")
-        print(f"[debug] user agent: {page.evaluate('navigator.userAgent')}")
         print(f"[debug] last {min(len(self._log), 40)} errors/failed requests:")
         for line in self._log[-40:]:
             print(f"[debug]   {line}")
@@ -296,6 +338,8 @@ class WyndhamClient:
             viewport={"width": 1440, "height": 900})
         ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        page.set_default_timeout(60_000)
+        page.set_default_navigation_timeout(90_000)
         page.on("console", lambda m: m.type == "error" and self._log.append(f"console: {m.text[:200]}"))
         page.on("response", lambda r: r.status >= 400 and self._log.append(
             f"HTTP {r.status} {r.request.method} {r.url.split('?')[0][:150]}"))
@@ -310,6 +354,11 @@ class WyndhamClient:
             self._dump(page, "signin-failure")
             ctx.close()
             raise
+        except PWError as e:
+            # Timeouts and net::ERR_* (Wi-Fi not up after wake, network change, ...).
+            self._dump(page, "signin-failure")
+            ctx.close()
+            raise WyndhamError(f"Browser/network error: {_first_line(e)}") from None
 
     def check_signin(self, product_id: str) -> None:
         """Sign in and reach the API, then stop. Raises MfaRequired if a texted code is needed."""

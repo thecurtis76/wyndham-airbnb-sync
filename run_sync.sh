@@ -47,25 +47,44 @@ echo "=== $(date) ==="
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
 
-run() { .venv/bin/python sync.py --out "$OUT/site" "$@"; }
-rc=0; run "$@" || rc=$?
-if [ "$rc" -eq "$NEEDS_CODE" ]; then
-  # Retrying won't help; it needs you once.
+# After the Mac wakes, Wi-Fi can take a while to come back. Wait for Wyndham to be
+# reachable (up to 10 minutes) instead of burning attempts on net::ERR_* errors.
+wait_for_network() {
+  local i
+  for i in $(seq 1 "${NET_WAIT_TRIES:-20}"); do
+    if curl -s -o /dev/null --max-time 10 https://clubwyndham.wyndhamdestinations.com/; then
+      [ "$i" -gt 1 ] && echo "Network is up."
+      return 0
+    fi
+    [ "$i" -eq 1 ] && echo "No internet yet; waiting up to 10 minutes..."
+    sleep "${NET_WAIT_SLEEP:-30}"
+  done
+  return 1
+}
+
+run() { rm -rf "$OUT/site"; .venv/bin/python sync.py --out "$OUT/site" "$@"; }
+needs_code() {
   notify "Club Wyndham wants a verification code. In Terminal: cd $PWD && ./run_sync.sh --check-signin"
-  exit "$rc"
-fi
-if [ "$rc" -ne 0 ]; then
-  echo "Run failed; retrying once in 2 minutes..."
-  sleep 120
-  rm -rf "$OUT/site"
-  rc=0; run "$@" || rc=$?
-  if [ "$rc" -eq "$NEEDS_CODE" ]; then
-    notify "Club Wyndham wants a verification code. In Terminal: cd $PWD && ./run_sync.sh --check-signin"
-    exit "$rc"
-  elif [ "$rc" -ne 0 ]; then
-    notify "Sync failed twice. ./run_sync.sh --status for details (log: $LOG)"
-    exit "$rc"
+  exit "$NEEDS_CODE"
+}
+
+rc=1
+for wait in ${RETRY_WAITS:-0 120 300}; do      # 3 attempts: now, +2 min, +5 min
+  if [ "$wait" -gt 0 ]; then
+    echo "Run failed; retrying in $((wait / 60)) minutes..."
+    sleep "$wait"
   fi
+  if ! wait_for_network; then
+    echo "SKIPPED: no internet connection for 10 minutes; the last published feeds stay live."
+    exit 0                                       # not a sync failure; no notification
+  fi
+  rc=0; run "$@" || rc=$?
+  [ "$rc" -eq "$NEEDS_CODE" ] && needs_code       # retrying can't help
+  [ "$rc" -eq 0 ] && break
+done
+if [ "$rc" -ne 0 ]; then
+  notify "Sync failed 3 times. ./run_sync.sh --status for details (log: $LOG)"
+  exit "$rc"
 fi
 
 # Publish: replace the gh-pages branch with this run's feeds (no history kept).

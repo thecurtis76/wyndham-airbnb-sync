@@ -16,6 +16,7 @@ _HEADER = re.compile(r"^=== (.+) ===$")
 class Run:
     started: dt.datetime
     published: bool = False
+    skipped: bool = False
     retried: bool = False
     needs_code: bool = False
     error: str = ""
@@ -25,6 +26,8 @@ class Run:
     def result(self) -> str:
         if self.published:
             return "published (after retry)" if self.retried else "published"
+        if self.skipped:
+            return "skipped: Mac was offline"
         if self.needs_code:
             return "FAILED: needs verification code"
         if self.error:
@@ -56,6 +59,10 @@ def parse_log(text: str) -> list[Run]:
         r.lines.append(line)
         if line.startswith("Published to GitHub Pages"):
             r.published = True
+        elif line.startswith("SKIPPED:"):
+            r.skipped = True
+        elif line.startswith("playwright._impl._errors.") and not r.error:
+            r.error = line.split(":", 1)[-1].strip()   # older runs logged raw tracebacks
         elif "retrying" in line:
             r.retried = True
         elif line.startswith("ERROR:"):
@@ -95,10 +102,12 @@ def report(days: int, last_sync_url: str | None, now: dt.datetime | None = None,
     out = [f"Scheduled runs, last {days} days ({len(runs)} run{'' if len(runs) == 1 else 's'}):"]
     ok = sum(r.published for r in runs)
     retried = sum(r.published and r.retried for r in runs)
-    failed = [r for r in runs if not r.published]
-    out.append(f"  {ok} published ({retried} needed a retry), {len(failed)} failed")
+    skipped = sum(r.skipped for r in runs)
+    failed = [r for r in runs if not r.published and not r.skipped]
+    out.append(f"  {ok} published ({retried} needed a retry), {len(failed)} failed"
+               + (f", {skipped} skipped (Mac offline)" if skipped else ""))
     for r in runs[-12:]:
-        mark = "✓" if r.published else "✗"
+        mark = "✓" if r.published else "–" if r.skipped else "✗"
         out.append(f"  {mark} {r.started:%a %b %d %H:%M}  {r.result}")
     if len(runs) > 12:
         out.insert(2, f"  (showing the most recent 12)")

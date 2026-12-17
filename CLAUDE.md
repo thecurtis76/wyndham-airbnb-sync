@@ -28,8 +28,19 @@ so the feed only has to be approximately current.
   visitor. Detect signed-in by "Log Out" in the page, not by URL.
 - Use `channel="chromium"` (full Chrome, new-headless) with a normal UA; the default
   headless shell announces "HeadlessChrome" and the site runs Akamai bot management.
-- The Okta form occasionally ignores the first submit (page script error,
-  `FS is not defined`). Sign-in retries once; run_sync.sh retries the whole run once.
+- The Okta form often ignores the first submit (about half of runs in Dec 2026; page
+  script errors such as `FS is not defined`, or the widget re-rendering and wiping the
+  typed values). `_login` refills until the values stick, clicks the real submit button,
+  and treats "still on the form after 20 s" as ignored; `_open_calendar` tries 3 times.
+- After sign-in Wyndham passes through `/us/en/loading` and can take over a minute to
+  render `/owner/account`; reading `innerText` can fail meanwhile. Waits are 90-120 s and
+  `_state` falls back to a visible "Log Out" control.
+- Wyndham sometimes redirects to `/us/en/down-for-maintenance`; that's reported as
+  "down for maintenance", not retried as a sign-in problem.
+- Most other failures were the Mac's network right after wake (`net::ERR_INTERNET_DISCONNECTED`,
+  `ERR_NETWORK_CHANGED`, goto timeouts). run_sync.sh waits up to 10 min for the network
+  (logs `SKIPPED:` and exits 0 without notifying if it never comes up), then makes 3
+  attempts (now, +2 min, +5 min). Playwright errors become one-line `WyndhamError`s.
 - **Availability API:** `POST api.wvc.wyndhamdestinations.com/resort-operations/v3/resorts/calendar/availability`
   with `{productId, startDate, endDate, partyId, consumerTypes:["REF|CLUB WYNDHAM PLUS"]}`.
   ~31 days max per request (longer = "Invalid Search Criteria"). Window is ~15 months.

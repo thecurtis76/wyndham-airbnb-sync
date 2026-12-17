@@ -65,6 +65,17 @@ class StatusTests(unittest.TestCase):
         self.assertIn("--check-signin", r)
         self.assertIn("Next scheduled run: Sat Nov 14 13:23", r)
 
+    def test_skipped_and_raw_errors(self):
+        log = ("=== Thu Dec 17 13:30:11 EST 2026 ===\n"
+               "SKIPPED: no internet connection for 10 minutes; the last published feeds stay live.\n"
+               "=== Wed Dec 16 13:23:52 EST 2026 ===\n"
+               "playwright._impl._errors.TimeoutError: Page.goto: Timeout 30000ms exceeded.\n")
+        runs = status.parse_log(log)
+        self.assertEqual(runs[0].result, "skipped: Mac was offline")
+        self.assertIn("Timeout 30000ms", runs[1].result)
+        r = status.report(7, None, now=dt.datetime(2026, 12, 17, 20, 0), log_text=log)
+        self.assertIn("0 published (0 needed a retry), 1 failed, 1 skipped (Mac offline)", r)
+
     def test_next_scheduled_wraps_midnight(self):
         self.assertEqual(status.next_scheduled(dt.datetime(2026, 11, 14, 20, 0)),
                          dt.datetime(2026, 11, 15, 1, 23))
